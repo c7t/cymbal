@@ -372,17 +372,19 @@ class Stats {
 }
 
 // Time each phase of a scripted performance, in units of real time.
-function bench(buf, fs, wasm) {
+// onPhase(name, speed) hears each result as it comes.
+function bench(buf, fs, wasm, onPhase = () => {}) {
   const e = new Engine(buf, fs, wasm, 1), n = 128, out = {};
   e.warm();
   const run = (name, sec) => {
     const blocks = Math.round(sec * fs / n), t0 = performance.now();
     for (let i = 0; i < blocks; i++) e.render(n);
     out[name] = +(blocks * n / fs / ((performance.now() - t0) / 1000)).toFixed(2);
+    onPhase(name, out[name]);
   };
-  run('idle', 0.2);
-  e.strike(0.92 * A, 0, 10); run('strike', 0.05); run('ring', 0.5);  // the stick stays on for its 50 ms cap
-  e.finger(A, 1.2); run('choke', 0.3); e.lift(); run('ring after', 0.3);
+  run('idle', 0.1);
+  e.strike(0.92 * A, 0, 10); run('strike', 0.05); run('ring', 0.25);  // the stick stays on for its 50 ms cap
+  e.finger(A, 1.2); run('choke', 0.15); e.lift(); run('ring after', 0.15);
   return out;
 }
 
@@ -431,10 +433,15 @@ if (typeof registerProcessor === 'function') {
   });
 } else if (typeof WorkerGlobalScope !== 'undefined') {
   // Run as a Web Worker: benchmark both engines off the audio thread.
+  // Each result posts as it comes, so a caller that gives up still has the earlier ones.
   onmessage = ({ data: d }) => {
-    const w = instantiate(d.wasm), res = { js: bench(d.buf, d.fs, null) };
-    if (w) res.wasm = bench(d.buf, d.fs, w);
-    postMessage(res);
+    const engines = [['js', null]], w = instantiate(d.wasm);
+    if (w) engines.push(['wasm', w]);
+    for (const [name, inst] of engines) {
+      postMessage({ start: name });
+      bench(d.buf, d.fs, inst, (phase, x) => postMessage({ engine: name, phase, x }));
+    }
+    postMessage({ done: true });
   };
 } else if (typeof module !== 'undefined') {
   module.exports = { Engine, bench, instantiate };

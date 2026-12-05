@@ -44,7 +44,7 @@ footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:0 max
 {
 const RB = 0.06 / 0.2032, RC = 0.012 / 0.2032;  // bell and clamp radii as fractions of the edge
 const HOLD_MS = 200;
-const VERSION = '5fafd7a';  // stamped by publish.sh
+const VERSION = 'c93af00';  // stamped by publish.sh
 const REPORTS = 'https://dumpster-498301-default-rtdb.firebaseio.com/cymbal/reports.json';
 // ?engine=js forces the JS engine. Otherwise dsp.wasm runs where the browser has WASM SIMD.
 const ENGINE = new URLSearchParams(location.search).get('engine') === 'js' ? 'js' : 'wasm';
@@ -178,38 +178,56 @@ function draw(now) {
 }
 requestAnimationFrame(draw);
 
+// Resolve with the promise's value, or with fallback() after ms.
+function within(ms, promise, fallback) {
+  return Promise.race([promise, new Promise(res => setTimeout(() => res(fallback()), ms))]);
+}
 function ask(type) {
   return new Promise(res => { pending.set(type, d => { pending.delete(type); res(d); }); node.port.postMessage({ type }); });
 }
-// Time both engines in a worker, away from the audio thread.
-function benchmark() {
-  return new Promise(res => {
-    const w = new Worker('worklet.js');
-    const done = d => { w.terminate(); res(d); };
-    w.onmessage = e => done(e.data);
-    w.onerror = e => done({ error: String(e.message) });
+// Time both engines in a worker, away from the audio thread. Gives up after ms,
+// keeping the phases that finished.
+function benchmark(ms, progress) {
+  const out = {};
+  let w = null;
+  const run = new Promise(res => {
+    w = new Worker('worklet.js');
+    w.onmessage = ({ data: d }) => {
+      if (d.start) progress(d.start);
+      else if (d.done) res(out);
+      else (out[d.engine] ??= {})[d.phase] = d.x;
+    };
+    w.onerror = e => { out.error = String(e.message); res(out); };
     w.postMessage({ buf: bank.slice(0), wasm: wasmBytes, fs: ac.sampleRate });
   });
+  return within(ms, run, () => ({ ...out, timedOut: ms / 1000 })).finally(() => w?.terminate());
 }
 async function device() {
   const n = navigator, ua = n.userAgentData;
   let hints = null;
   if (ua?.getHighEntropyValues) {
-    try { hints = await ua.getHighEntropyValues(['model', 'platformVersion']); } catch (e) { hints = String(e); }
+    hints = await within(3000, ua.getHighEntropyValues(['model', 'platformVersion']).catch(e => String(e)), () => 'timed out');
   }
   return { ua: n.userAgent, hints, cores: n.hardwareConcurrency, memory: n.deviceMemory ?? null,
            screen: [screen.width, screen.height, devicePixelRatio] };
 }
 slowBtn.addEventListener('click', async () => {
   if (!ready) { slowBtn.textContent = 'Play the cymbal for a bit first, then press this again.'; return; }
-  slowBtn.disabled = true; slowBtn.textContent = 'Measuring, about 10 seconds…';
+  slowBtn.disabled = true; slowBtn.textContent = 'Measuring…';
+  const t = performance.now(), progress = e => {
+    slowBtn.textContent = `Measuring the ${e === 'js' ? 'JavaScript' : 'WebAssembly'} engine (gives up at 45 s)…`;
+  };
   try {
-    const [stats, bench, dev] = await Promise.all([ask('stats'), benchmark(), device()]);
+    const [stats, bench, dev] = await Promise.all([
+      within(3000, ask('stats'), () => ({ timedOut: 3 })), benchmark(45000, progress), device()]);
+    bench.seconds = Math.round((performance.now() - t) / 100) / 10;
+    slowBtn.textContent = 'Sending…';
     const report = { version: VERSION, engine, modes, requested: ENGINE, wasm: !!wasmBytes,
       audio: { sampleRate: ac.sampleRate, baseLatency: ac.baseLatency, outputLatency: ac.outputLatency ?? null },
       session: { seconds: Math.round((performance.now() - t0) / 1000), strikes, chokes },
       stats, bench, device: dev };
     const r = await fetch(REPORTS, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout?.(15000),
       body: JSON.stringify({ t: { '.sv': 'timestamp' }, r: JSON.stringify(report) }) });
     if (!r.ok) throw new Error(`the server said ${r.status}`);
     const { name } = await r.json();
