@@ -21,7 +21,7 @@ header{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 18px;padding:16p
 h1{margin:0;font-size:clamp(26px,4vw,36px);line-height:1.05;font-weight:700;font-stretch:112%}
 #hint{color:var(--dim)}
 .fig{position:relative;flex:1;min-height:300px}
-.fig>canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;cursor:pointer}
+.fig>canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;cursor:pointer}
 #status{position:absolute;left:0;right:0;bottom:14px;text-align:center;color:var(--dim);font-size:14px;pointer-events:none}
 footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:0 max(4vw,16px) 14px;color:var(--dim);font-size:14px}
 #meter{font-variant-numeric:tabular-nums}
@@ -44,7 +44,7 @@ footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:0 max
 {
 const RB = 0.06 / 0.2032, RC = 0.012 / 0.2032;  // bell and clamp radii as fractions of the edge
 const HOLD_MS = 200;
-const VERSION = '9fc7683';  // stamped by publish.sh
+const VERSION = '542dec3';  // stamped by publish.sh
 const REPORTS = 'https://c7t-cymbal.firebaseio.com/reports.json';  // web/firebase/
 // ?engine=js forces the JS engine. Otherwise dsp.wasm runs where the browser has WASM SIMD.
 const ENGINE = new URLSearchParams(location.search).get('engine') === 'js' ? 'js' : 'wasm';
