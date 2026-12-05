@@ -44,7 +44,7 @@ footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:0 max
 {
 const RB = 0.06 / 0.2032, RC = 0.012 / 0.2032;  // bell and clamp radii as fractions of the edge
 const HOLD_MS = 200;
-const VERSION = 'd0d63f7';  // stamped by publish.sh
+const VERSION = 'e0a9295';  // stamped by publish.sh
 const REPORTS = 'https://c7t-cymbal.firebaseio.com/reports.json';  // web/firebase/
 // ?engine=js forces the JS engine. Otherwise dsp.wasm runs where the browser has WASM SIMD.
 const ENGINE = new URLSearchParams(location.search).get('engine') === 'js' ? 'js' : 'wasm';
@@ -130,7 +130,7 @@ cv.addEventListener('pointerdown', e => {
   const p = polar(e);
   if (p.r > 1.02) return;
   e.preventDefault(); cv.setPointerCapture(e.pointerId);
-  if (ac && ac.state === 'suspended') ac.resume();
+  resume();
   start();
   const s = { ...p, t: performance.now(), held: false };
   s.timer = setTimeout(() => { s.held = true; chokes++; placePad(s); }, HOLD_MS);
@@ -142,7 +142,13 @@ cv.addEventListener('pointermove', e => {
   Object.assign(s, polar(e));
   if (s.held) placePad(s);
 });
+// Chrome on Android grants audio on a touch's release, not its press, unless the site
+// is already trusted. So resume on both.
+function resume() {
+  if (ac && ac.state === 'suspended') ac.resume().catch(err => note(`audio resume failed: ${err}`));
+}
 function release(e) {
+  resume();
   const s = pointers.get(e.pointerId);
   if (!s) return;
   clearTimeout(s.timer); pointers.delete(e.pointerId);
