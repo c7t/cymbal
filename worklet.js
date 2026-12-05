@@ -2,6 +2,10 @@
 // Every mode is an exactly stepped damped oscillator. A strike is a stick on a
 // Hertz spring and a held finger is a pad of point dampers, both solved
 // implicitly each sample. A band-energy cascade stands in for the nonlinearity.
+//
+// With a dsp.wasm instance, the state arrays live in its memory and its
+// kernels run free() and slow(). Without one, the JS methods do. Both read
+// and write the same arrays, so they agree to rounding.
 
 const A = 0.2032;          // radius, m
 const CTL = 32;            // cascade control interval, samples
@@ -12,11 +16,21 @@ const PAD_RING = 6,  // slow() unrolls the pad's 1 + PAD_RING = 7 points
 // The pad touches modes below PAD_FMAX. The cascade drains the rest into them.
 const PAD_FMAX = 6000;
 const NP = 1 + PAD_RING;
+const MAXN = 4096;  // samples per render call, matching dsp.c
+// Array ids for dsp.c's ptr().
+const ARR = ['a11', 'a12', 'a21', 'a22', 'b1', 'b2', 'q', 'qd', 'decay', 'gain', 'cq', 'cqd', 'o0', 'o1', 'phis'];
+const PAD0 = ARR.length, OUTL = PAD0 + NP, OUTR = OUTL + 1, STICK = OUTL + 2, PADINV = OUTL + 3, CROSS = OUTL + 4, CF = OUTL + 5;
+// stick[] fields
+const SY = 0, SV = 1, ST = 2, SALPHA = 3, SON = 4, SMASS = 5, SKH = 6;
 
 class Engine {
-  constructor(buf, fs) {
+  constructor(buf, fs, wasm = null, seed = (Math.random() * 2 ** 32) >>> 0) {
     const h = new Int32Array(buf, 0, 3);
     const M = this.M = h[0], np_ = h[1], nr = this.nr = h[2];
+    if (wasm && M % 2) wasm = null;  // the kernels step modes in pairs
+    this.wasm = wasm;
+    const view = (id, n) => wasm ? new Float64Array(wasm.memory.buffer, wasm.ptr(id), n) : new Float64Array(n);
+    this.rand = mulberry32(seed); this.spare = null;
     let o = 12;
     const f32 = (n) => { const a = new Float32Array(buf, o, n); o += 4 * n; return a; };
     const f = f32(M), sigma = f32(M), n = f32(M), kind = f32(M), prof = f32(M);
@@ -26,7 +40,7 @@ class Engine {
     this.nprof = np_;
     this.prow = new Float64Array(np_);
     const k = this.k = 1 / fs;
-    const c = this.c = Array.from({ length: 6 }, () => new Float64Array(M));
+    const c = this.c = Array.from({ length: 6 }, (_, i) => view(i, M));
     this.w2 = new Float64Array(M);
     this.band = new Int32Array(M);
     let nb = 0;
@@ -45,17 +59,20 @@ class Engine {
     this.padFmax = PAD_FMAX; this.f = f;
     this.count = new Float64Array(nb);
     for (let m = 0; m < M; m++) this.count[this.band[m]]++;
-    this.q = new Float64Array(M); this.qd = new Float64Array(M);
-    this.decay = new Float64Array(M).fill(1); this.gain = new Float64Array(M);
-    this.cq = new Float64Array(M); this.cqd = new Float64Array(M);
-    this.out = [this.shape(A * Math.hypot(0.7, 0.3), Math.atan2(0.3, 0.7)),
-                this.shape(A * Math.hypot(0.5, 0.6), Math.atan2(-0.6, -0.5))];
-    this.phis = new Float64Array(M);
-    this.stick = { active: false, y: 0, v: 0, t: 0 };
-    this.pad = Array.from({ length: NP }, () => new Float64Array(M));
-    this.padInv = new Float64Array(NP * NP);
-    this.padT = new Float64Array(M * NP);  // pad shapes interleaved by mode
-    this.cp = new Float64Array(NP); this.vp = new Float64Array(NP);
+    for (const [i, name] of ARR.entries()) if (i >= 6) this[name] = view(i, M);
+    this.decay.fill(1);
+    this.shape(A * Math.hypot(0.7, 0.3), Math.atan2(0.3, 0.7), this.o0);
+    this.shape(A * Math.hypot(0.5, 0.6), Math.atan2(-0.6, -0.5), this.o1);
+    this.out = [this.o0, this.o1];
+    this.L = view(OUTL, MAXN); this.R = view(OUTR, MAXN);
+    this.stick = view(STICK, 8);
+    this.stick[SMASS] = STICK_MASS; this.stick[SKH] = KH;
+    this.pad = Array.from({ length: NP }, (_, i) => view(PAD0 + i, M));
+    this.padInv = view(PADINV, NP * NP);
+    this.cp = view(CROSS, NP);
+    this.cfArr = view(CF, 1);
+    this.padT = new Float64Array(M * NP);  // pad shapes interleaved by mode, for the JS path
+    this.vp = new Float64Array(NP);
     this.padOn = false; this.cf = 0; this.MP = 0;
     this.wv = new Float64Array(NP); this.F = new Float64Array(NP);
     this.since = 0;
@@ -80,7 +97,8 @@ class Engine {
     let alpha = 0;
     const b1 = this.c[4];
     for (let m = 0; m < this.M; m++) { ws += this.phis[m] * this.q[m]; alpha += this.phis[m] ** 2 * b1[m]; }
-    Object.assign(this.stick, { active: true, y: ws, v, t: 0, alpha: alpha + this.k * this.k / STICK_MASS });
+    const st = this.stick;
+    st[SON] = 1; st[SY] = ws; st[SV] = v; st[ST] = 0; st[SALPHA] = alpha + this.k * this.k / STICK_MASS;
     this.cross();
   }
 
@@ -104,11 +122,11 @@ class Engine {
     // Modes are sorted by frequency, so the pad acts on the prefix [0, MP).
     let MP = 0;
     while (MP < this.M && this.f[MP] < this.padFmax) MP++;
-    this.MP = MP;
+    this.MP = MP = Math.min(MP + (MP % 2), this.M);  // even, for dsp.c
     for (const p of this.pad) p.fill(0, MP);
     for (let i = 0; i < NP; i++) for (let m = 0; m < this.M; m++) this.padT[m * NP + i] = this.pad[i][m];
     this.cross();
-    const cf = this.cf = PAD_DAMPING / NP, b2 = this.c[5], M = this.M;
+    const cf = this.cf = this.cfArr[0] = PAD_DAMPING / NP, b2 = this.c[5], M = this.M;
     // Solve (I + cf G) F = cf v for pad forces, where G[i][j] = sum pad_i pad_j b2.
     const G = new Float64Array(NP * 2 * NP);
     for (let i = 0; i < NP; i++) {
@@ -133,16 +151,44 @@ class Engine {
 
   lift() { this.padOn = false; }
 
+  gauss() {
+    if (this.spare !== null) { const s = this.spare; this.spare = null; return s; }
+    let u = 0; while (u === 0) u = this.rand();
+    const v = this.rand(), r = Math.sqrt(-2 * Math.log(u));
+    this.spare = r * Math.sin(2 * Math.PI * v);
+    return r * Math.cos(2 * Math.PI * v);
+  }
+
+  // Silence the cymbal: no motion, no cascade plan, stick and pad off.
+  reset() {
+    for (const a of [this.q, this.qd, this.cq, this.cqd, this.gain]) a.fill(0);
+    this.decay.fill(1);
+    this.stick[SON] = 0; this.padOn = false; this.since = 0;
+  }
+
+  // Play a strike and a choke, then reset. The JIT optimizes JS and WASM only
+  // once they run hot, and the first strike would otherwise miss its deadline.
+  warm() {
+    this.strike(0.92 * A, 0, 10);
+    for (let i = 0; i < 40; i++) this.render(128);
+    this.finger(A, 1.2);
+    for (let i = 0; i < 40; i++) this.render(128);
+    this.reset();
+  }
+
+  state() { return this.stick[SON] ? 'strike' : this.padOn ? 'choke' : 'free'; }
+
   // Solve F = kh max(d - alpha F, 0)^1.5 for F >= 0.
   contact(d0, alpha) {
     if (d0 <= 0) return 0;
-    let lo = 0, hi = d0 / alpha, F = Math.min(KH * d0 ** 1.5, hi);
+    let lo = 0, hi = d0 / alpha, F = Math.min(KH * d0 * Math.sqrt(d0), hi);
     for (let it = 0; it < 30; it++) {
-      const d = d0 - alpha * F, g = F - KH * d ** 1.5;
+      // Rounding can leave d just below zero at F = hi, and d ** 1.5 would be NaN.
+      const d = Math.max(d0 - alpha * F, 0), g = F - KH * d * Math.sqrt(d);
+      if (Math.abs(g) < 1e-9 * (1 + F)) break;
       if (g > 0) hi = F; else lo = F;
       const Fn = F - g / (1 + 1.5 * KH * alpha * Math.sqrt(d));
       F = Fn > lo && Fn < hi ? Fn : 0.5 * (lo + hi);
-      if (Math.abs(g) < 1e-9 * (1 + F)) break;
     }
     return F;
   }
@@ -167,7 +213,7 @@ class Engine {
       const b = band[m];
       this.decay[m] = dfac[b];
       if (inc[b] > 0) {
-        cqd[m] = gauss(); cq[m] = gauss() / Math.sqrt(w2[m]);
+        cqd[m] = this.gauss(); cq[m] = this.gauss() / Math.sqrt(w2[m]);
         Aa[b] += cqd[m] * cqd[m] + w2[m] * cq[m] * cq[m];
         Bq[b] += cqd[m] * qd[m] + w2[m] * cq[m] * q[m];
       } else { cq[m] = 0; cqd[m] = 0; }
@@ -213,7 +259,7 @@ class Engine {
     const { q, qd, decay, gain, cq, cqd, M, MP, k, phis, padT, vp, F, cp, padInv } = this;
     const o0 = this.out[0], o1 = this.out[1], st = this.stick, padOn = this.padOn, cf = this.cf;
     for (let t = t0; t < t1; t++) {
-      const sOn = st.active;
+      const sOn = st[SON] !== 0;
       let ws = 0, v0 = 0, v1 = 0, v2 = 0, v3 = 0, v4 = 0, v5 = 0, v6 = 0;
       for (let m = 0; m < m1; m++) {
         let x = q[m], v = qd[m];
@@ -236,9 +282,9 @@ class Engine {
       vp[0] = v0; vp[1] = v1; vp[2] = v2; vp[3] = v3; vp[4] = v4; vp[5] = v5; vp[6] = v6;
       let Fs = 0;
       if (sOn) {
-        Fs = this.contact(st.y + k * st.v - ws, st.alpha);
-        st.v -= k * Fs / STICK_MASS; st.y += k * st.v; st.t += k;
-        if (Fs === 0 && (st.v < 0 || st.t > 0.05)) st.active = false;
+        Fs = this.contact(st[SY] + k * st[SV] - ws, st[SALPHA]);
+        st[SV] -= k * Fs / STICK_MASS; st[SY] += k * st[SV]; st[ST] += k;
+        if (Fs === 0 && (st[SV] < 0 || st[ST] > 0.05)) st[SON] = 0;
       }
       if (padOn) {
         for (let i = 0; i < NP; i++) vp[i] = cf * (vp[i] + Fs * cp[i]);
@@ -265,18 +311,20 @@ class Engine {
     }
   }
 
-  render(L, R) {
-    const n = L.length;
+  // Render n samples into this.L and this.R.
+  render(n) {
+    const L = this.L, R = this.R;
+    L.fill(0, 0, n); R.fill(0, 0, n);
     for (let t = 0; t < n;) {
       if (this.since >= CTL) { this.cascade(); this.since = 0; }
-      const t1 = Math.min(n, t + CTL - this.since);
-      if (this.stick.active) {
-        this.slow(L, R, t, t1, this.M);
+      const t1 = Math.min(n, t + CTL - this.since), w = this.wasm;
+      if (this.stick[SON]) {
+        if (w) w.slow(this.M, t, t1, +this.padOn, this.MP, this.k); else this.slow(L, R, t, t1, this.M);
       } else if (this.padOn) {
-        this.slow(L, R, t, t1, this.MP);
-        this.free(L, R, t, t1, this.MP, this.M);
+        if (w) { w.slow(this.MP, t, t1, 1, this.MP, this.k); w.free_modes(this.MP, this.M, t, t1); }
+        else { this.slow(L, R, t, t1, this.MP); this.free(L, R, t, t1, this.MP, this.M); }
       } else {
-        this.free(L, R, t, t1);
+        if (w) w.free_modes(0, this.M, t, t1); else this.free(L, R, t, t1);
       }
       this.since += t1 - t; t = t1;
     }
@@ -291,23 +339,69 @@ function half(h) {
   return s * (1 + f / 1024) * 2 ** (e - 15);
 }
 
-let spare = null;
-function gauss() {
-  if (spare !== null) { const s = spare; spare = null; return s; }
-  let u = 0; while (u === 0) u = Math.random();
-  const v = Math.random(), r = Math.sqrt(-2 * Math.log(u));
-  spare = r * Math.sin(2 * Math.PI * v);
-  return r * Math.cos(2 * Math.PI * v);
+function mulberry32(a) {
+  return () => {
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Instantiate dsp.wasm from its bytes or a compiled module. Null where WASM or SIMD is missing.
+function instantiate(wasm) {
+  if (!wasm) return null;
+  try {
+    const mod = wasm instanceof WebAssembly.Module ? wasm : new WebAssembly.Module(wasm);
+    return new WebAssembly.Instance(mod, {}).exports;
+  } catch (e) {
+    if (e instanceof WebAssembly.CompileError || e instanceof WebAssembly.LinkError) return null;
+    throw e;
+  }
+}
+
+// Time per render call against its real-time budget, by engine state.
+class Stats {
+  constructor() { this.by = {}; }
+  add(state, ms, budget) {
+    const s = this.by[state] ??= { n: 0, ms: 0, max: 0, over: 0, hist: new Array(24).fill(0) };
+    const x = ms / budget;
+    s.n++; s.ms += ms; s.max = Math.max(s.max, x); if (x > 1) s.over++;
+    s.hist[Math.min(Math.floor(x * 8), 23)]++;  // bins of 1/8 of the budget
+  }
+}
+
+// Time each phase of a scripted performance, in units of real time.
+function bench(buf, fs, wasm) {
+  const e = new Engine(buf, fs, wasm, 1), n = 128, out = {};
+  e.warm();
+  const run = (name, sec) => {
+    const blocks = Math.round(sec * fs / n), t0 = performance.now();
+    for (let i = 0; i < blocks; i++) e.render(n);
+    out[name] = +(blocks * n / fs / ((performance.now() - t0) / 1000)).toFixed(2);
+  };
+  run('idle', 0.2);
+  e.strike(0.92 * A, 0, 10); run('strike', 0.05); run('ring', 0.5);  // the stick stays on for its 50 ms cap
+  e.finger(A, 1.2); run('choke', 0.3); e.lift(); run('ring after', 0.3);
+  return out;
 }
 
 if (typeof registerProcessor === 'function') {
+  const clock = globalThis.performance?.now ? () => performance.now() : () => Date.now();
+  const timer = globalThis.performance?.now ? 'performance.now' : 'Date.now';
   registerProcessor('cymbal', class extends AudioWorkletProcessor {
     constructor() {
       super();
-      this.eng = null; this.gain = 0.12;
-      this.L = new Float64Array(128); this.R = new Float64Array(128);
+      this.eng = null; this.gain = 0.12; this.stats = new Stats();
+      this.win = 0; this.winMs = 0; this.peak = 0;
       this.port.onmessage = ({ data: d }) => {
-        if (d.type === 'bank') this.eng = new Engine(d.buf, sampleRate);
+        if (d.type === 'bank') {
+          const w = d.engine === 'js' ? null : instantiate(d.wasm);
+          this.eng = new Engine(d.buf, sampleRate, w);
+          this.eng.warm();
+          this.port.postMessage({ type: 'engine', engine: w ? 'wasm' : 'js', modes: this.eng.M });
+        }
+        else if (d.type === 'stats') this.port.postMessage({ type: 'stats', timer, by: this.stats.by });
         else if (!this.eng) return;
         else if (d.type === 'strike') this.eng.strike(d.r * A, d.th, d.v);
         else if (d.type === 'finger') this.eng.finger(d.r * A, d.th);
@@ -316,20 +410,32 @@ if (typeof registerProcessor === 'function') {
     }
     process(_, outputs) {
       const out = outputs[0], n = out[0].length;
-      if (!this.eng) return true;
-      if (this.L.length !== n) { this.L = new Float64Array(n); this.R = new Float64Array(n); }
-      this.L.fill(0); this.R.fill(0);
-      this.eng.render(this.L, this.R);
+      if (!this.eng || n > MAXN) return true;
+      const state = this.eng.state(), t0 = clock();
+      this.eng.render(n);
+      const ms = clock() - t0, budget = 1000 * n / sampleRate, L = this.eng.L, R = this.eng.R;
       let peak = 0;
       for (let t = 0; t < n; t++) {
-        out[0][t] = Math.tanh(this.gain * this.L[t]);
-        if (out[1]) out[1][t] = Math.tanh(this.gain * this.R[t]);
-        peak = Math.max(peak, Math.abs(this.L[t]));
+        out[0][t] = Math.tanh(this.gain * L[t]);
+        if (out[1]) out[1][t] = Math.tanh(this.gain * R[t]);
+        peak = Math.max(peak, Math.abs(L[t]));
       }
-      this.port.postMessage(peak * this.gain);
+      this.stats.add(state === 'free' ? (peak > 1e-3 ? 'ring' : 'idle') : state, ms, budget);
+      this.peak = Math.max(this.peak, peak * this.gain); this.winMs += ms;
+      if (++this.win === 16) {
+        this.port.postMessage({ type: 'meter', peak: this.peak, load: this.winMs / (16 * budget) });
+        this.win = 0; this.winMs = 0; this.peak = 0;
+      }
       return true;
     }
   });
+} else if (typeof WorkerGlobalScope !== 'undefined') {
+  // Run as a Web Worker: benchmark both engines off the audio thread.
+  onmessage = ({ data: d }) => {
+    const w = instantiate(d.wasm), res = { js: bench(d.buf, d.fs, null) };
+    if (w) res.wasm = bench(d.buf, d.fs, w);
+    postMessage(res);
+  };
 } else if (typeof module !== 'undefined') {
-  module.exports = { Engine };
+  module.exports = { Engine, bench, instantiate };
 }
