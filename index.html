@@ -53,7 +53,7 @@ h1{margin:0;font-size:clamp(26px,4vw,36px);line-height:1.05;font-weight:700;font
 {
 const RB = 0.0689 / 0.2286, RC = 0.012 / 0.2286;  // bell and clamp radii as fractions of the edge
 const HOLD_MS = 200;
-const VERSION = '8f6b033';  // stamped by publish.sh
+const VERSION = '2153675';  // stamped by publish.sh
 const REPORTS = 'https://c7t-cymbal.firebaseio.com/reports.json';  // web/firebase/
 // ?engine=js forces the JS engine. Otherwise dsp.wasm runs where the browser has WASM SIMD.
 const ENGINE = new URLSearchParams(location.search).get('engine') === 'js' ? 'js' : 'wasm';
@@ -165,9 +165,9 @@ function release(e) {
   if (!s) return;
   clearTimeout(s.timer); pointers.delete(e.pointerId);
   if (!s.held) {
-    // A 30 ms tap hits at 52 m/s, the fitted ff, and a 200 ms one at 2 m/s, 28 dB softer.
+    // The fitted speeds: a 30 ms tap hits ff (52 m/s), a 100 ms one near mf and a 200 ms one pp.
     const u = Math.min(Math.max((performance.now() - s.t - 30) / 170, 0), 1);
-    const v = 2 * (52 / 2) ** ((1 - u) ** 1.5);
+    const v = 52 * (0.39 / 52) ** (u * u);
     send({ type: 'strike', r: Math.min(s.r, 1), th: s.th, v }); strikes++;
     ripples.push({ x: s.x, y: s.y, t: performance.now(), v });
   } else {
@@ -202,7 +202,7 @@ function draw(now) {
   for (let i = ripples.length - 1; i >= 0; i--) {
     const p = ripples[i], a = (now - p.t) / 600;
     if (a >= 1) { ripples.splice(i, 1); continue; }
-    ctx.strokeStyle = `rgba(255,250,235,${(1 - a) * (0.3 + 0.7 * Math.log(p.v / 2) / Math.log(52 / 2))})`; ctx.lineWidth = 2;
+    ctx.strokeStyle = `rgba(255,250,235,${(1 - a) * (0.3 + 0.7 * Math.log(p.v / 0.39) / Math.log(52 / 0.39))})`; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.arc(cx + p.x * R, cy + p.y * R, 6 + a * R * 0.25, 0, 7); ctx.stroke();
   }
   // The hand's pad.

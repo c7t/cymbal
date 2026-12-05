@@ -9,7 +9,7 @@
 
 let A = 0;                 // radius in m, from the bank
 const CTL = 32;            // cascade control interval, samples
-const KAPPA = 153, PEXP = 0.5, BAND_LO = 100.0;
+const KAPPA = 153, PEXP = 0.5, CHI = 8000, REXP = 1, BAND_LO = 100.0;
 const STICK_MASS = 0.003, KH = 1e10;
 const PAD_RING = 6,  // slow() unrolls the pad's 1 + PAD_RING = 7 points
       PAD_RADIUS = 0.03, PAD_DAMPING = 1000.0;
@@ -22,11 +22,11 @@ const SLEEP_E = 1e-12;
 const GTAB = 8192;  // a power of 2
 const MAXN = 4096;  // samples per render call, matching dsp.c
 // Array ids for dsp.c's ptr().
-const ARR = ['a11', 'a12', 'a21', 'a22', 'b1', 'b2', 'q', 'qd', 'decay', 'gain', 'cq', 'cqd', 'o0', 'o1', 'phis'];
+const ARR = ['a11', 'a12', 'a21', 'a22', 'b1', 'b2', 'k11', 'k12', 'k21', 'k22', 'q', 'qd', 'decay', 'gain', 'cq', 'cqd', 'o0', 'o1', 'phis'];
 const PAD0 = ARR.length, OUTL = PAD0 + NP, OUTR = OUTL + 1, STICK = OUTL + 2, PADINV = OUTL + 3, CROSS = OUTL + 4, CF = OUTL + 5;
 const BAND = OUTL + 6, W2 = OUTL + 7, WINV = OUTL + 8, GTABV = OUTL + 9, BANDV = OUTL + 10, MAXB = 64;
 // Rows of the per-band array, as in dsp.c.
-const BE = 0, BINC = 1, BDFAC = 2, BA = 3, BB = 4, BG = 5;
+const BE = 0, BINC = 1, BDFAC = 2, BA = 3, BB = 4, BG = 5, BJ = 6;
 // stick[] fields
 const SY = 0, SV = 1, ST = 2, SALPHA = 3, SON = 4, SMASS = 5, SKH = 6;
 
@@ -59,7 +59,7 @@ class Engine {
     const c = this.c = Array.from({ length: 6 }, (_, i) => view(i, M));
     this.w2 = view(W2, M); this.winv = view(WINV, M);
     this.band = view(BAND, M);
-    this.bv = wasm ? Array.from({ length: 6 }, (_, i) => new Float64Array(wasm.memory.buffer, wasm.ptr(BANDV) + 8 * MAXB * i, MAXB)) : null;
+    this.bv = wasm ? Array.from({ length: 7 }, (_, i) => new Float64Array(wasm.memory.buffer, wasm.ptr(BANDV) + 8 * MAXB * i, MAXB)) : null;
     let nb = 0;
     for (let m = 0; m < M; m++) {
       const w0 = 2 * Math.PI * f[m], s = sigma[m];
@@ -81,6 +81,8 @@ class Engine {
     for (let m = 0; m < M; m++) this.count[this.band[m]]++;
     for (const [i, name] of ARR.entries()) if (i >= 6) this[name] = view(i, M);
     this.decay.fill(1);
+    this.kc = [this.k11, this.k12, this.k21, this.k22];
+    this.unturn();
     // Pickup velocity, left and right, as weights on each mode's velocity. See web/export.py.
     this.o0.set(outs[0]); this.o1.set(outs[nout > 1 ? 1 : 0]);
     this.out = [this.o0, this.o1];
@@ -180,10 +182,13 @@ class Engine {
     return r * Math.cos(2 * Math.PI * v);
   }
 
+  // Step every mode by its plain step matrix, with no phase turn.
+  unturn() { for (let i = 0; i < 4; i++) this.kc[i].set(this.c[i].subarray(0, this.M)); }
+
   // Silence the cymbal: no motion, no cascade plan, stick and pad off.
   reset() {
     for (const a of [this.q, this.qd, this.cq, this.cqd, this.gain]) a.fill(0);
-    this.decay.fill(1);
+    this.decay.fill(1); this.unturn();
     this.stick[SON] = 0; this.padOn = false; this.since = 0;
   }
 
@@ -271,11 +276,28 @@ class Engine {
     }
     if (w) w.cascade_gain(M);
     else for (let m = 0; m < M; m++) this.gain[m] = g[band[m]];
+    // Phase steps, as in modal.cascade, folded into each mode's step matrix.
+    const sj = w ? bv[BJ] : new Float64Array(nband);
+    for (let b = 0; b < nband; b++) sj[b] = E[b] > 0 ? Math.sqrt(2 * CHI * (E[b] / count[b]) ** REXP * dt) / CTL : 0;
+    const ij = Math.floor(this.rand() * GTAB);
+    if (w) w.cascade_jitter(M, ij, stride);
+    else {
+      const [a11, a12, a21, a22] = this.c, [k11, k12, k21, k22] = this.kc, gt = this.gtab;
+      for (let m = 0, i = ij; m < M; m++) {
+        const s = sj[band[m]];
+        if (s === 0) { k11[m] = a11[m]; k12[m] = a12[m]; k21[m] = a21[m]; k22[m] = a22[m]; continue; }
+        i = (i + stride) & mask;
+        const j = gt[i] * s, jw = j * this.winv[m], jv = j / this.winv[m];
+        k11[m] = a11[m] + jw * a21[m]; k12[m] = a12[m] + jw * a22[m];
+        k21[m] = a21[m] - jv * a11[m]; k22[m] = a22[m] - jv * a12[m];
+        this.decay[m] /= Math.sqrt(1 + j * j);
+      }
+    }
   }
 
   // Free update of modes [m0, m1) over samples [t0, t1), adding pickup velocity to L and R.
   free(L, R, t0, t1, m0 = 0, m1 = this.M) {
-    const [a11, a12, a21, a22] = this.c, { q, qd, decay, gain, cq, cqd, M } = this;
+    const [a11, a12, a21, a22] = this.kc, { q, qd, decay, gain, cq, cqd, M } = this;
     const o0 = this.out[0], o1 = this.out[1];
     for (let m = m0; m < m1; m++) {
       let x = q[m], v = qd[m];
@@ -304,7 +326,7 @@ class Engine {
   // readings, then the contact and pad forces with the pickup readings.
   // Modes [0, m1) only. The stick needs every mode, the pad only [0, MP).
   slow(L, R, t0, t1, m1) {
-    const [a11, a12, a21, a22, b1, b2] = this.c;
+    const [a11, a12, a21, a22] = this.kc, b1 = this.c[4], b2 = this.c[5];
     const { q, qd, decay, gain, cq, cqd, M, MP, k, phis, padT, vp, F, cp, padInv } = this;
     const o0 = this.out[0], o1 = this.out[1], st = this.stick, padOn = this.padOn, cf = this.cf;
     for (let t = t0; t < t1; t++) {
