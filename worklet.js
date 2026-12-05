@@ -3,9 +3,9 @@
 // Hertz spring and a held finger is a pad of point dampers, both solved
 // implicitly each sample. A band-energy cascade stands in for the nonlinearity.
 //
-// With a dsp.wasm instance, the state arrays live in its memory and its
-// kernels run free() and slow(). Without one, the JS methods do. Both read
-// and write the same arrays, so they agree to rounding.
+// With a dsp.wasm instance, the state arrays live in its memory as float32
+// and its kernels run free() and slow(). Without one, the JS methods do, in
+// float64. The setup and the cascade are shared.
 
 const A = 0.2032;          // radius, m
 const CTL = 32;            // cascade control interval, samples
@@ -19,6 +19,7 @@ const NP = 1 + PAD_RING;
 // Below this total mode energy the cymbal is about 100 dB under a medium strike,
 // and render() stops stepping modes until the next strike or touch.
 const SLEEP_E = 1e-12;
+const GTAB = 8192;  // a power of 2
 const MAXN = 4096;  // samples per render call, matching dsp.c
 // Array ids for dsp.c's ptr().
 const ARR = ['a11', 'a12', 'a21', 'a22', 'b1', 'b2', 'q', 'qd', 'decay', 'gain', 'cq', 'cqd', 'o0', 'o1', 'phis'];
@@ -30,10 +31,15 @@ class Engine {
   constructor(buf, fs, wasm = null, seed = (Math.random() * 2 ** 32) >>> 0) {
     const h = new Int32Array(buf, 0, 3);
     const M = this.M = h[0], np_ = h[1], nr = this.nr = h[2];
-    if (wasm && M % 2) wasm = null;  // the kernels step modes in pairs
+    if (wasm && M % 4) wasm = null;  // the kernels step modes in fours
     this.wasm = wasm;
-    const view = (id, n) => wasm ? new Float64Array(wasm.memory.buffer, wasm.ptr(id), n) : new Float64Array(n);
+    // Mode arrays are float32 in dsp.c, and the rest float64.
+    const view = (id, n) => !wasm ? new Float64Array(n)
+      : new (id < OUTL ? Float32Array : Float64Array)(wasm.memory.buffer, wasm.ptr(id), n);
     this.rand = mulberry32(seed); this.spare = null;
+    // Gaussians for the cascade's carriers, read at a random offset and odd stride on each
+    // call. Drawing millions per second with Box-Muller took most of the render time.
+    this.gtab = Float64Array.from({ length: GTAB }, () => this.gauss());
     let o = 12;
     const f32 = (n) => { const a = new Float32Array(buf, o, n); o += 4 * n; return a; };
     const f = f32(M), sigma = f32(M), n = f32(M), kind = f32(M), prof = f32(M);
@@ -44,17 +50,19 @@ class Engine {
     this.prow = new Float64Array(np_);
     const k = this.k = 1 / fs;
     const c = this.c = Array.from({ length: 6 }, (_, i) => view(i, M));
-    this.w2 = new Float64Array(M);
+    this.w2 = new Float64Array(M); this.winv = new Float64Array(M);
     this.band = new Int32Array(M);
     let nb = 0;
     for (let m = 0; m < M; m++) {
       const w0 = 2 * Math.PI * f[m], s = sigma[m];
       const wd = Math.sqrt(Math.max(w0 * w0 - s * s, 1e-12));
       const e = Math.exp(-s * k), cs = Math.cos(wd * k), sn = Math.sin(wd * k);
-      c[0][m] = e * (cs + s / wd * sn); c[1][m] = e * sn / wd;
-      c[2][m] = -e * w0 * w0 / wd * sn; c[3][m] = e * (cs - s / wd * sn);
-      c[4][m] = (1 - c[0][m]) / (w0 * w0); c[5][m] = c[1][m];
-      this.w2[m] = w0 * w0;
+      const a11 = e * (cs + s / wd * sn), a22 = e * (cs - s / wd * sn);
+      // dsp.c takes the diagonal minus one, which float32 holds to full precision.
+      c[0][m] = wasm ? a11 - 1 : a11; c[3][m] = wasm ? a22 - 1 : a22;
+      c[1][m] = e * sn / wd; c[2][m] = -e * w0 * w0 / wd * sn;
+      c[4][m] = (1 - a11) / (w0 * w0); c[5][m] = e * sn / wd;
+      this.w2[m] = w0 * w0; this.winv[m] = 1 / w0;
       this.band[m] = Math.max(Math.floor(3 * Math.log2(Math.max(f[m], 1) / BAND_LO)), 0);
       nb = Math.max(nb, this.band[m] + 1);
     }
@@ -126,7 +134,7 @@ class Engine {
     // Modes are sorted by frequency, so the pad acts on the prefix [0, MP).
     let MP = 0;
     while (MP < this.M && this.f[MP] < this.padFmax) MP++;
-    this.MP = MP = Math.min(MP + (MP % 2), this.M);  // even, for dsp.c
+    this.MP = MP = Math.min(Math.ceil(MP / 4) * 4, this.M);  // a multiple of 4, for dsp.c
     for (const p of this.pad) p.fill(0, MP);
     for (let i = 0; i < NP; i++) for (let m = 0; m < this.M; m++) this.padT[m * NP + i] = this.pad[i][m];
     this.cross();
@@ -201,7 +209,11 @@ class Engine {
   cascade() {
     const { M, nband, band, q, qd, w2, count, cq, cqd } = this;
     const E = new Float64Array(nband), out = new Float64Array(nband), inc = new Float64Array(nband);
-    for (let m = 0; m < M; m++) E[band[m]] += 0.5 * (qd[m] * qd[m] + w2[m] * q[m] * q[m]);
+    for (let m = 0; m < M; m++) {
+      const em = 0.5 * (qd[m] * qd[m] + w2[m] * q[m] * q[m]);
+      // Zero modes that have died away before float32 reaches subnormals, which are slow on x86.
+      if (em < 1e-30) { q[m] = 0; qd[m] = 0; } else E[band[m]] += em;
+    }
     if (!this.stick[SON] && !this.padOn && E.reduce((a, b) => a + b, 0) < SLEEP_E) {
       this.reset(); this.asleep = true; return;
     }
@@ -215,12 +227,15 @@ class Engine {
     }
     const dfac = new Float64Array(nband).fill(1);
     for (let b = 0; b < nband; b++) if (out[b] > 0) dfac[b] = (1 - out[b] / E[b]) ** (0.5 / CTL);
-    const Aa = new Float64Array(nband), Bq = new Float64Array(nband);
+    const Aa = new Float64Array(nband), Bq = new Float64Array(nband), gt = this.gtab;
+    const mask = GTAB - 1, stride = 1 + 2 * Math.floor(this.rand() * (GTAB / 2));
+    let i1 = Math.floor(this.rand() * GTAB), i2 = Math.floor(this.rand() * GTAB);
     for (let m = 0; m < M; m++) {
       const b = band[m];
       this.decay[m] = dfac[b];
       if (inc[b] > 0) {
-        cqd[m] = this.gauss(); cq[m] = this.gauss() / Math.sqrt(w2[m]);
+        i1 = (i1 + stride) & mask; i2 = (i2 + stride) & mask;
+        cqd[m] = gt[i1]; cq[m] = gt[i2] * this.winv[m];
         Aa[b] += cqd[m] * cqd[m] + w2[m] * cq[m] * cq[m];
         Bq[b] += cqd[m] * qd[m] + w2[m] * cq[m] * q[m];
       } else { cq[m] = 0; cqd[m] = 0; }
