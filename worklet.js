@@ -16,6 +16,9 @@ const PAD_RING = 6,  // slow() unrolls the pad's 1 + PAD_RING = 7 points
 // The pad touches modes below PAD_FMAX. The cascade drains the rest into them.
 const PAD_FMAX = 6000;
 const NP = 1 + PAD_RING;
+// Below this total mode energy the cymbal is about 100 dB under a medium strike,
+// and render() stops stepping modes until the next strike or touch.
+const SLEEP_E = 1e-12;
 const MAXN = 4096;  // samples per render call, matching dsp.c
 // Array ids for dsp.c's ptr().
 const ARR = ['a11', 'a12', 'a21', 'a22', 'b1', 'b2', 'q', 'qd', 'decay', 'gain', 'cq', 'cqd', 'o0', 'o1', 'phis'];
@@ -77,6 +80,7 @@ class Engine {
     this.wv = new Float64Array(NP); this.F = new Float64Array(NP);
     this.since = 0;
     this.kappa = KAPPA;
+    this.asleep = false;
   }
 
   // Mode shapes at one point.
@@ -176,7 +180,7 @@ class Engine {
     this.reset();
   }
 
-  state() { return this.stick[SON] ? 'strike' : this.padOn ? 'choke' : 'free'; }
+  state() { return this.stick[SON] ? 'strike' : this.padOn ? 'choke' : this.asleep ? 'asleep' : 'free'; }
 
   // Solve F = kh max(d - alpha F, 0)^1.5 for F >= 0.
   contact(d0, alpha) {
@@ -198,6 +202,9 @@ class Engine {
     const { M, nband, band, q, qd, w2, count, cq, cqd } = this;
     const E = new Float64Array(nband), out = new Float64Array(nband), inc = new Float64Array(nband);
     for (let m = 0; m < M; m++) E[band[m]] += 0.5 * (qd[m] * qd[m] + w2[m] * q[m] * q[m]);
+    if (!this.stick[SON] && !this.padOn && E.reduce((a, b) => a + b, 0) < SLEEP_E) {
+      this.reset(); this.asleep = true; return;
+    }
     const dt = CTL * this.k;
     for (let b = 0; b < nband - 1; b++) {
       if (!count[b] || !count[b + 1]) continue;
@@ -315,6 +322,10 @@ class Engine {
   render(n) {
     const L = this.L, R = this.R;
     L.fill(0, 0, n); R.fill(0, 0, n);
+    if (this.asleep) {
+      if (!this.stick[SON] && !this.padOn) return;
+      this.asleep = false;
+    }
     for (let t = 0; t < n;) {
       if (this.since >= CTL) { this.cascade(); this.since = 0; }
       const t1 = Math.min(n, t + CTL - this.since), w = this.wasm;
@@ -396,19 +407,31 @@ if (typeof registerProcessor === 'function') {
       super();
       this.eng = null; this.gain = 0.12; this.stats = new Stats();
       this.win = 0; this.winMs = 0; this.peak = 0;
+      const log = msg => this.port.postMessage({ type: 'log', msg });
+      log('processor constructed');
       this.port.onmessage = ({ data: d }) => {
-        if (d.type === 'bank') {
-          const w = d.engine === 'js' ? null : instantiate(d.wasm);
-          this.eng = new Engine(d.buf, sampleRate, w);
-          this.eng.warm();
-          this.port.postMessage({ type: 'engine', engine: w ? 'wasm' : 'js', modes: this.eng.M });
-        }
-        else if (d.type === 'stats') this.port.postMessage({ type: 'stats', timer, by: this.stats.by });
-        else if (!this.eng) return;
-        else if (d.type === 'strike') this.eng.strike(d.r * A, d.th, d.v);
-        else if (d.type === 'finger') this.eng.finger(d.r * A, d.th);
-        else if (d.type === 'lift') this.eng.lift();
+        try { this.receive(d, log); } catch (e) { log(`error: ${e?.stack ?? e}`); throw e; }
       };
+    }
+    receive(d, log) {
+      if (d.type === 'bank') {
+        log(`bank received, ${d.buf.byteLength} bytes, wasm ${d.wasm ? d.wasm.byteLength : 'none'}`);
+        let t = clock();
+        const w = d.engine === 'js' ? null : instantiate(d.wasm);
+        log(`wasm ${w ? 'instantiated' : 'unavailable'} in ${Math.round(clock() - t)} ms`);
+        t = clock();
+        this.eng = new Engine(d.buf, sampleRate, w);
+        log(`engine built in ${Math.round(clock() - t)} ms`);
+        t = clock();
+        this.eng.warm();
+        log(`warmed in ${Math.round(clock() - t)} ms`);
+        this.port.postMessage({ type: 'engine', engine: w ? 'wasm' : 'js', modes: this.eng.M });
+      }
+      else if (d.type === 'stats') this.port.postMessage({ type: 'stats', timer, by: this.stats.by });
+      else if (!this.eng) return;
+      else if (d.type === 'strike') this.eng.strike(d.r * A, d.th, d.v);
+      else if (d.type === 'finger') this.eng.finger(d.r * A, d.th);
+      else if (d.type === 'lift') this.eng.lift();
     }
     process(_, outputs) {
       const out = outputs[0], n = out[0].length;
@@ -422,7 +445,7 @@ if (typeof registerProcessor === 'function') {
         if (out[1]) out[1][t] = Math.tanh(this.gain * R[t]);
         peak = Math.max(peak, Math.abs(L[t]));
       }
-      this.stats.add(state === 'free' ? (peak > 1e-3 ? 'ring' : 'idle') : state, ms, budget);
+      this.stats.add(state === 'free' ? (peak > 1e-3 ? 'ring' : 'quiet') : state, ms, budget);
       this.peak = Math.max(this.peak, peak * this.gain); this.winMs += ms;
       if (++this.win === 16) {
         this.port.postMessage({ type: 'meter', peak: this.peak, load: this.winMs / (16 * budget) });
@@ -434,8 +457,11 @@ if (typeof registerProcessor === 'function') {
 } else if (typeof WorkerGlobalScope !== 'undefined') {
   // Run as a Web Worker: benchmark both engines off the audio thread.
   // Each result posts as it comes, so a caller that gives up still has the earlier ones.
+  postMessage({ log: 'worker loaded' });
   onmessage = ({ data: d }) => {
+    postMessage({ log: 'worker received bank' });
     const engines = [['js', null]], w = instantiate(d.wasm);
+    postMessage({ log: `worker wasm ${w ? 'instantiated' : 'unavailable'}` });
     if (w) engines.push(['wasm', w]);
     for (const [name, inst] of engines) {
       postMessage({ start: name });

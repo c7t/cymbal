@@ -44,13 +44,18 @@ footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:0 max
 {
 const RB = 0.06 / 0.2032, RC = 0.012 / 0.2032;  // bell and clamp radii as fractions of the edge
 const HOLD_MS = 200;
-const VERSION = 'e5e3e7c';  // stamped by publish.sh
+const VERSION = 'a144d6f';  // stamped by publish.sh
 const REPORTS = 'https://c7t-cymbal.firebaseio.com/reports.json';  // web/firebase/
 // ?engine=js forces the JS engine. Otherwise dsp.wasm runs where the browser has WASM SIMD.
 const ENGINE = new URLSearchParams(location.search).get('engine') === 'js' ? 'js' : 'wasm';
 const meter = document.getElementById('meter'), slowBtn = document.getElementById('slow');
 let wasmBytes = null, engine = '', modes = 0, load = 0, strikes = 0, chokes = 0, t0 = performance.now();
 const pending = new Map();  // reply type -> resolver
+// Startup and error events, with seconds since load, for the report.
+const events = [];
+function note(msg) { events.push([+((performance.now() - t0) / 1000).toFixed(2), String(msg).slice(0, 500)]); }
+addEventListener('error', e => note(`page error: ${e.message} at ${e.filename}:${e.lineno}`));
+addEventListener('unhandledrejection', e => note(`unhandled rejection: ${e.reason?.stack ?? e.reason}`));
 const cv = document.getElementById('c'), ctx = cv.getContext('2d'), status = document.getElementById('status');
 let bank = null, ac = null, node = null, ready = false, level = 0;
 const ripples = [], pointers = new Map();
@@ -71,20 +76,26 @@ loadBank().then(b => { bank = b; status.textContent = 'Tap the cymbal to start.'
 async function start() {
   if (ac || !bank) return;
   ac = new AudioContext({ latencyHint: 'interactive' });
+  note(`audio context ${ac.state}, ${ac.sampleRate} Hz`);
+  ac.onstatechange = () => note(`audio context ${ac.state}`);
   try {
     await ac.audioWorklet.addModule('worklet.js');
+    note('worklet module loaded');
     node = new AudioWorkletNode(ac, 'cymbal', { outputChannelCount: [2] });
+    node.onprocessorerror = e => note(`processor error: ${e.message ?? e.type}`);
     node.connect(ac.destination);
     node.port.onmessage = ({ data: d }) => {
       if (d.type === 'meter') {
         level = Math.max(level * 0.9, d.peak); load = d.load;
         meter.textContent = `${engine} · audio load ${Math.round(100 * load)}%`;
-      } else if (d.type === 'engine') { engine = d.engine; modes = d.modes; }
+      } else if (d.type === 'engine') { engine = d.engine; modes = d.modes; note(`engine ${engine} ready`); }
+      else if (d.type === 'log') note(`worklet: ${d.msg}`);
       pending.get(d.type)?.(d);
     };
     node.port.postMessage({ type: 'bank', buf: bank.slice(0), wasm: wasmBytes, engine: ENGINE });
     ready = true; status.textContent = '';
   } catch (err) {
+    note(`audio start failed: ${err?.stack ?? err}`);
     status.textContent = 'Audio could not start in this browser.';
   }
 }
@@ -193,7 +204,8 @@ function benchmark(ms, progress) {
   const run = new Promise(res => {
     w = new Worker('worklet.js');
     w.onmessage = ({ data: d }) => {
-      if (d.start) progress(d.start);
+      if (d.log) note(d.log);
+      else if (d.start) progress(d.start);
       else if (d.done) res(out);
       else (out[d.engine] ??= {})[d.phase] = d.x;
     };
@@ -211,28 +223,37 @@ async function device() {
   return { ua: n.userAgent, hints, cores: n.hardwareConcurrency, memory: n.deviceMemory ?? null,
            screen: [screen.width, screen.height, devicePixelRatio] };
 }
+async function post(report) {
+  const r = await fetch(REPORTS, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout?.(15000),
+    body: JSON.stringify({ t: { '.sv': 'timestamp' }, r: JSON.stringify(report) }) });
+  if (!r.ok) throw new Error(`the server said ${r.status}`);
+  return (await r.json()).name;
+}
+// Send what we have at once, then pause the audio, benchmark, and send that.
 slowBtn.addEventListener('click', async () => {
   if (!ready) { slowBtn.textContent = 'Play the cymbal for a bit first, then press this again.'; return; }
-  slowBtn.disabled = true; slowBtn.textContent = 'Measuring…';
+  slowBtn.disabled = true; slowBtn.textContent = 'Sending part 1 of 2…';
   const t = performance.now(), progress = e => {
-    slowBtn.textContent = `Measuring the ${e === 'js' ? 'JavaScript' : 'WebAssembly'} engine (gives up at 45 s)…`;
+    slowBtn.textContent = `Part 2: measuring the ${e === 'js' ? 'JavaScript' : 'WebAssembly'} engine (gives up at 45 s)…`;
   };
   try {
-    const [stats, bench, dev] = await Promise.all([
-      within(3000, ask('stats'), () => ({ timedOut: 3 })), benchmark(45000, progress), device()]);
-    bench.seconds = Math.round((performance.now() - t) / 100) / 10;
-    slowBtn.textContent = 'Sending…';
-    const report = { version: VERSION, engine, modes, requested: ENGINE, wasm: !!wasmBytes,
-      audio: { sampleRate: ac.sampleRate, baseLatency: ac.baseLatency, outputLatency: ac.outputLatency ?? null },
+    const [stats, dev] = await Promise.all([within(3000, ask('stats'), () => ({ timedOut: 3 })), device()]);
+    const report = { part: 1, version: VERSION, engine, modes, requested: ENGINE, wasm: !!wasmBytes,
+      audio: { sampleRate: ac.sampleRate, state: ac.state, baseLatency: ac.baseLatency, outputLatency: ac.outputLatency ?? null },
       session: { seconds: Math.round((performance.now() - t0) / 1000), strikes, chokes },
-      stats, bench, device: dev };
-    const r = await fetch(REPORTS, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout?.(15000),
-      body: JSON.stringify({ t: { '.sv': 'timestamp' }, r: JSON.stringify(report) }) });
-    if (!r.ok) throw new Error(`the server said ${r.status}`);
-    const { name } = await r.json();
-    slowBtn.textContent = `Sent. Thank you. Report ${name.slice(-6)}.`;
+      stats, device: dev, events: events.slice() };
+    const first = await post(report);
+    slowBtn.textContent = 'Part 2: pausing the sound to measure…';
+    await within(2000, ac.suspend(), () => null);
+    const bench = await benchmark(45000, progress);
+    bench.seconds = Math.round((performance.now() - t) / 100) / 10;
+    ac.resume();
+    slowBtn.textContent = 'Sending part 2 of 2…';
+    await post({ part: 2, first, version: VERSION, bench, events: events.slice(report.events.length) });
+    slowBtn.textContent = `Sent. Thank you. Report ${first.slice(-6)}.`;
   } catch (e) {
+    ac.resume();
     slowBtn.disabled = false; slowBtn.textContent = `Could not send (${e.message}). Tap to try again.`;
   }
 });
