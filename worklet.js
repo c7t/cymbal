@@ -24,6 +24,9 @@ const MAXN = 4096;  // samples per render call, matching dsp.c
 // Array ids for dsp.c's ptr().
 const ARR = ['a11', 'a12', 'a21', 'a22', 'b1', 'b2', 'q', 'qd', 'decay', 'gain', 'cq', 'cqd', 'o0', 'o1', 'phis'];
 const PAD0 = ARR.length, OUTL = PAD0 + NP, OUTR = OUTL + 1, STICK = OUTL + 2, PADINV = OUTL + 3, CROSS = OUTL + 4, CF = OUTL + 5;
+const BAND = OUTL + 6, W2 = OUTL + 7, WINV = OUTL + 8, GTABV = OUTL + 9, BANDV = OUTL + 10, MAXB = 64;
+// Rows of the per-band array, as in dsp.c.
+const BE = 0, BINC = 1, BDFAC = 2, BA = 3, BB = 4, BG = 5;
 // stick[] fields
 const SY = 0, SV = 1, ST = 2, SALPHA = 3, SON = 4, SMASS = 5, SKH = 6;
 
@@ -33,13 +36,15 @@ class Engine {
     const M = this.M = h[0], np_ = h[1], nr = this.nr = h[2];
     if (wasm && M % 4) wasm = null;  // the kernels step modes in fours
     this.wasm = wasm;
-    // Mode arrays are float32 in dsp.c, and the rest float64.
-    const view = (id, n) => !wasm ? new Float64Array(n)
-      : new (id < OUTL ? Float32Array : Float64Array)(wasm.memory.buffer, wasm.ptr(id), n);
+    // Mode arrays are float32 in dsp.c, the band index int32, and the rest float64.
+    const arrayType = id => id === BAND ? Int32Array : id < OUTL || (id >= W2 && id <= GTABV) ? Float32Array : Float64Array;
+    const view = (id, n) => !wasm ? new (id === BAND ? Int32Array : Float64Array)(n)
+      : new (arrayType(id))(wasm.memory.buffer, wasm.ptr(id), n);
     this.rand = mulberry32(seed); this.spare = null;
     // Gaussians for the cascade's carriers, read at a random offset and odd stride on each
     // call. Drawing millions per second with Box-Muller took most of the render time.
-    this.gtab = Float64Array.from({ length: GTAB }, () => this.gauss());
+    this.gtab = view(GTABV, GTAB);
+    for (let i = 0; i < GTAB; i++) this.gtab[i] = this.gauss();
     let o = 12;
     const f32 = (n) => { const a = new Float32Array(buf, o, n); o += 4 * n; return a; };
     const f = f32(M), sigma = f32(M), n = f32(M), kind = f32(M), prof = f32(M);
@@ -50,8 +55,9 @@ class Engine {
     this.prow = new Float64Array(np_);
     const k = this.k = 1 / fs;
     const c = this.c = Array.from({ length: 6 }, (_, i) => view(i, M));
-    this.w2 = new Float64Array(M); this.winv = new Float64Array(M);
-    this.band = new Int32Array(M);
+    this.w2 = view(W2, M); this.winv = view(WINV, M);
+    this.band = view(BAND, M);
+    this.bv = wasm ? Array.from({ length: 6 }, (_, i) => new Float64Array(wasm.memory.buffer, wasm.ptr(BANDV) + 8 * MAXB * i, MAXB)) : null;
     let nb = 0;
     for (let m = 0; m < M; m++) {
       const w0 = 2 * Math.PI * f[m], s = sigma[m];
@@ -67,6 +73,7 @@ class Engine {
       nb = Math.max(nb, this.band[m] + 1);
     }
     this.nband = nb;
+    if (nb > MAXB) throw new Error(`${nb} bands, more than dsp.c holds`);
     this.padFmax = PAD_FMAX; this.f = f;
     this.count = new Float64Array(nb);
     for (let m = 0; m < M; m++) this.count[this.band[m]]++;
@@ -207,14 +214,21 @@ class Engine {
 
   // Plan the next CTL samples of band-energy exchange. See modal.cascade.
   cascade() {
-    const { M, nband, band, q, qd, w2, count, cq, cqd } = this;
-    const E = new Float64Array(nband), out = new Float64Array(nband), inc = new Float64Array(nband);
-    for (let m = 0; m < M; m++) {
+    const { M, nband, band, q, qd, w2, count, cq, cqd } = this, w = this.wasm, bv = this.bv;
+    // Per-mode loops run in dsp.c when it is loaded. The per-band decisions stay here.
+    const E = w ? bv[BE] : new Float64Array(nband);
+    const inc = w ? bv[BINC].fill(0, 0, nband) : new Float64Array(nband);
+    const dfac = w ? bv[BDFAC].fill(1, 0, nband) : new Float64Array(nband).fill(1);
+    const out = new Float64Array(nband);
+    if (w) w.cascade_energy(M, nband);
+    else for (let m = 0; m < M; m++) {
       const em = 0.5 * (qd[m] * qd[m] + w2[m] * q[m] * q[m]);
       // Zero modes that have died away before float32 reaches subnormals, which are slow on x86.
       if (em < 1e-30) { q[m] = 0; qd[m] = 0; } else E[band[m]] += em;
     }
-    if (!this.stick[SON] && !this.padOn && E.reduce((a, b) => a + b, 0) < SLEEP_E) {
+    let total = 0;
+    for (let b = 0; b < nband; b++) total += E[b];
+    if (!this.stick[SON] && !this.padOn && total < SLEEP_E) {
       this.reset(); this.asleep = true; return;
     }
     const dt = CTL * this.k;
@@ -225,25 +239,37 @@ class Engine {
       if (fl > 0) { fl = Math.min(fl, 0.25 * E[b]); out[b] += fl; inc[b + 1] += fl; }
       else { fl = Math.min(-fl, 0.25 * E[b + 1]); out[b + 1] += fl; inc[b] += fl; }
     }
-    const dfac = new Float64Array(nband).fill(1);
     for (let b = 0; b < nband; b++) if (out[b] > 0) dfac[b] = (1 - out[b] / E[b]) ** (0.5 / CTL);
-    const Aa = new Float64Array(nband), Bq = new Float64Array(nband), gt = this.gtab;
     const mask = GTAB - 1, stride = 1 + 2 * Math.floor(this.rand() * (GTAB / 2));
     let i1 = Math.floor(this.rand() * GTAB), i2 = Math.floor(this.rand() * GTAB);
-    for (let m = 0; m < M; m++) {
-      const b = band[m];
-      this.decay[m] = dfac[b];
-      if (inc[b] > 0) {
-        i1 = (i1 + stride) & mask; i2 = (i2 + stride) & mask;
-        cqd[m] = gt[i1]; cq[m] = gt[i2] * this.winv[m];
-        Aa[b] += cqd[m] * cqd[m] + w2[m] * cq[m] * cq[m];
-        Bq[b] += cqd[m] * qd[m] + w2[m] * cq[m] * q[m];
-      } else { cq[m] = 0; cqd[m] = 0; }
+    const Aa = w ? bv[BA] : new Float64Array(nband), Bq = w ? bv[BB] : new Float64Array(nband);
+    if (w) w.cascade_plan(M, nband, i1, i2, stride);
+    else {
+      const gt = this.gtab;
+      for (let m = 0; m < M; m++) {
+        const b = band[m];
+        this.decay[m] = dfac[b];
+        if (inc[b] > 0) {
+          i1 = (i1 + stride) & mask; i2 = (i2 + stride) & mask;
+          cqd[m] = gt[i1]; cq[m] = gt[i2] * this.winv[m];
+          Aa[b] += cqd[m] * cqd[m] + w2[m] * cq[m] * cq[m];
+          Bq[b] += cqd[m] * qd[m] + w2[m] * cq[m] * q[m];
+        } else { cq[m] = 0; cqd[m] = 0; }
+      }
     }
-    const g = new Float64Array(nband);
-    for (let b = 0; b < nband; b++)
-      if (inc[b] > 0 && Aa[b] > 0) g[b] = (-Bq[b] + Math.sqrt(Bq[b] * Bq[b] + 2 * Aa[b] * inc[b])) / Aa[b];
-    for (let m = 0; m < M; m++) this.gain[m] = g[band[m]] / CTL;
+    const g = w ? bv[BG] : new Float64Array(nband);
+    for (let b = 0; b < nband; b++) {
+      g[b] = 0;
+      if (inc[b] > 0 && Aa[b] > 0) {
+        // The positive root of 0.5 A g^2 + B g = inc, in a form that doesn't cancel for B > 0.
+        // For B < 0 it is about -2B/A however small inc is: the kick reshuffles the band's
+        // phases, which is part of what the fit to shell.py relies on.
+        const D = Math.sqrt(Bq[b] * Bq[b] + 2 * Aa[b] * inc[b]);
+        g[b] = (Bq[b] > 0 ? 2 * inc[b] / (Bq[b] + D) : (D - Bq[b]) / Aa[b]) / CTL;
+      }
+    }
+    if (w) w.cascade_gain(M);
+    else for (let m = 0; m < M; m++) this.gain[m] = g[band[m]];
   }
 
   // Free update of modes [m0, m1) over samples [t0, t1), adding pickup velocity to L and R.
