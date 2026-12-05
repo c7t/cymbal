@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Crash cymbal</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@112,700;100,400&display=swap" rel="stylesheet">
+<style>
+/* VOICE  quiet, an instrument on a stand
+   IDEA   a drum riser seen from above, one crash under a spot
+   PICTURE the cymbal itself, bronze, lit, ringing with what you play
+   COLOUR and TYPE  stage black or studio white, bronze, one hot accent for the hand
+   LAYOUT  short title row, the cymbal fills the rest */
+:root{color-scheme:light dark;--bg:light-dark(#f4f4f2,#0d0c0b);--ink:light-dark(#1b1916,#ece6dc);--dim:light-dark(#6b655c,#968c7e)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Archivo,system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden}
+header{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 18px;padding:16px max(4vw,16px) 0}
+h1{margin:0;font-size:clamp(26px,4vw,36px);line-height:1.05;font-weight:700;font-stretch:112%}
+#hint{color:var(--dim)}
+.fig{position:relative;flex:1;min-height:300px}
+.fig>canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;cursor:pointer}
+#status{position:absolute;left:0;right:0;bottom:14px;text-align:center;color:var(--dim);font-size:14px;pointer-events:none}
+</style>
+</head>
+<body>
+<header>
+  <h1>Crash cymbal</h1>
+  <span id="hint">Tap to strike. Hold to choke. Quicker taps hit harder.</span>
+</header>
+<div class="fig"><canvas id="c"></canvas><div id="status">Loading modes…</div></div>
+<script>
+{
+const RB = 0.06 / 0.2032, RC = 0.012 / 0.2032;  // bell and clamp radii as fractions of the edge
+const HOLD_MS = 200;
+const cv = document.getElementById('c'), ctx = cv.getContext('2d'), status = document.getElementById('status');
+let bank = null, ac = null, node = null, ready = false, level = 0;
+const ripples = [], pointers = new Map();
+let pad = null;  // {x, y} in cymbal units while a hand is down
+
+// bank.txt is bank.bin in base64, for hosts that won't serve .bin.
+async function loadBank() {
+  const r = await fetch('bank.bin');
+  if (r.ok) return r.arrayBuffer();
+  const t = await (await fetch('bank.txt')).text(), s = atob(t.trim()), b = new Uint8Array(s.length);
+  for (let i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);
+  return b.buffer;
+}
+loadBank().then(b => { bank = b; status.textContent = 'Tap the cymbal to start.'; })
+  .catch(() => { status.textContent = 'Could not load the mode table.'; });
+
+async function start() {
+  if (ac || !bank) return;
+  ac = new AudioContext({ latencyHint: 'interactive' });
+  try {
+    await ac.audioWorklet.addModule('worklet.js');
+    node = new AudioWorkletNode(ac, 'cymbal', { outputChannelCount: [2] });
+    node.connect(ac.destination);
+    node.port.onmessage = e => { level = Math.max(level * 0.9, e.data); };
+    node.port.postMessage({ type: 'bank', buf: bank.slice(0) });
+    ready = true; status.textContent = '';
+  } catch (err) {
+    status.textContent = 'Audio could not start in this browser.';
+  }
+}
+function send(m) { if (ready) node.port.postMessage(m); }
+
+let W = 0, H = 0, R = 0, cx = 0, cy = 0;
+function resize() {
+  const d = devicePixelRatio || 1;
+  W = cv.clientWidth; H = cv.clientHeight;
+  cv.width = W * d; cv.height = H * d; ctx.setTransform(d, 0, 0, d, 0, 0);
+  R = Math.min(W, H) * 0.44; cx = W / 2; cy = H / 2;
+}
+const ro = new ResizeObserver(resize); ro.observe(cv);
+
+function polar(e) {
+  const b = cv.getBoundingClientRect(), x = (e.clientX - b.left - cx) / R, y = (e.clientY - b.top - cy) / R;
+  return { x, y, r: Math.hypot(x, y), th: Math.atan2(y, x) };
+}
+function placePad(p) { pad = p; send({ type: 'finger', r: Math.min(p.r, 1), th: p.th }); }
+function heldPointers() { return [...pointers.values()].filter(p => p.held); }
+
+cv.addEventListener('pointerdown', e => {
+  const p = polar(e);
+  if (p.r > 1.02) return;
+  e.preventDefault(); cv.setPointerCapture(e.pointerId);
+  if (ac && ac.state === 'suspended') ac.resume();
+  start();
+  const s = { ...p, t: performance.now(), held: false };
+  s.timer = setTimeout(() => { s.held = true; placePad(s); }, HOLD_MS);
+  pointers.set(e.pointerId, s);
+});
+cv.addEventListener('pointermove', e => {
+  const s = pointers.get(e.pointerId);
+  if (!s) return;
+  Object.assign(s, polar(e));
+  if (s.held) placePad(s);
+});
+function release(e) {
+  const s = pointers.get(e.pointerId);
+  if (!s) return;
+  clearTimeout(s.timer); pointers.delete(e.pointerId);
+  if (!s.held) {
+    // A 30 ms tap hits at 25 m/s, a 200 ms one at 3 m/s.
+    const u = Math.min(Math.max((performance.now() - s.t - 30) / 170, 0), 1);
+    const v = 3 + 22 * (1 - u) ** 1.5;
+    send({ type: 'strike', r: Math.min(s.r, 1), th: s.th, v });
+    ripples.push({ x: s.x, y: s.y, t: performance.now(), v });
+  } else {
+    const rest = heldPointers();
+    if (rest.length) placePad(rest[rest.length - 1]);
+    else { pad = null; send({ type: 'lift' }); }
+  }
+}
+cv.addEventListener('pointerup', release);
+cv.addEventListener('pointercancel', release);
+cv.addEventListener('contextmenu', e => e.preventDefault());
+
+function draw(now) {
+  ctx.clearRect(0, 0, W, H);
+  const glow = Math.min(level * 2, 1);
+  // Shadow, plate, lathe rings, bell, bolt.
+  ctx.fillStyle = 'rgba(0,0,0,0.18)';
+  ctx.beginPath(); ctx.ellipse(cx + R * 0.04, cy + R * 0.06, R, R, 0, 0, 7); ctx.fill();
+  const g = ctx.createRadialGradient(cx - R * 0.3, cy - R * 0.35, R * 0.05, cx, cy, R);
+  g.addColorStop(0, `hsl(42 ${70 + 20 * glow}% ${72 + 12 * glow}%)`);
+  g.addColorStop(0.55, `hsl(36 62% ${50 + 10 * glow}%)`);
+  g.addColorStop(1, 'hsl(30 55% 32%)');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, R, 0, 7); ctx.fill();
+  ctx.strokeStyle = 'rgba(70,40,10,0.13)'; ctx.lineWidth = 1;
+  for (let k = RB + 0.03; k < 1; k += 0.022) { ctx.beginPath(); ctx.arc(cx, cy, R * k, 0, 7); ctx.stroke(); }
+  const gb = ctx.createRadialGradient(cx - R * RB * 0.4, cy - R * RB * 0.5, 0, cx, cy, R * RB);
+  gb.addColorStop(0, 'hsl(44 85% 82%)'); gb.addColorStop(1, 'hsl(34 60% 42%)');
+  ctx.fillStyle = gb; ctx.beginPath(); ctx.arc(cx, cy, R * RB, 0, 7); ctx.fill();
+  ctx.strokeStyle = 'rgba(60,30,5,0.35)'; ctx.stroke();
+  ctx.fillStyle = 'hsl(30 20% 18%)'; ctx.beginPath(); ctx.arc(cx, cy, R * RC, 0, 7); ctx.fill();
+  // Strike ripples.
+  for (let i = ripples.length - 1; i >= 0; i--) {
+    const p = ripples[i], a = (now - p.t) / 600;
+    if (a >= 1) { ripples.splice(i, 1); continue; }
+    ctx.strokeStyle = `rgba(255,250,235,${(1 - a) * (0.3 + p.v / 40)})`; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cx + p.x * R, cy + p.y * R, 6 + a * R * 0.25, 0, 7); ctx.stroke();
+  }
+  // The hand's pad.
+  if (pad) {
+    ctx.fillStyle = 'rgba(214,64,40,0.35)'; ctx.strokeStyle = 'rgb(214,64,40)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cx + Math.min(pad.r, 1) * Math.cos(pad.th) * R, cy + Math.min(pad.r, 1) * Math.sin(pad.th) * R,
+      R * 0.03 / 0.2032, 0, 7); ctx.fill(); ctx.stroke();
+  }
+  level *= 0.97;
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+}
+</script>
+</body>
+</html>
