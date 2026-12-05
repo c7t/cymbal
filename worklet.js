@@ -7,10 +7,10 @@
 // and its kernels run free() and slow(). Without one, the JS methods do, in
 // float64. The setup and the cascade are shared.
 
-const A = 0.2032;          // radius, m
+let A = 0;                 // radius in m, from the bank
 const CTL = 32;            // cascade control interval, samples
-const KAPPA = 5.9e4, PEXP = 1.0, BAND_LO = 100.0;
-const STICK_MASS = 0.003, KH = 1e9;
+const KAPPA = 153, PEXP = 0.5, BAND_LO = 100.0;
+const STICK_MASS = 0.003, KH = 1e10;
 const PAD_RING = 6,  // slow() unrolls the pad's 1 + PAD_RING = 7 points
       PAD_RADIUS = 0.03, PAD_DAMPING = 1000.0;
 // The pad touches modes below PAD_FMAX. The cascade drains the rest into them.
@@ -32,8 +32,9 @@ const SY = 0, SV = 1, ST = 2, SALPHA = 3, SON = 4, SMASS = 5, SKH = 6;
 
 class Engine {
   constructor(buf, fs, wasm = null, seed = (Math.random() * 2 ** 32) >>> 0) {
-    const h = new Int32Array(buf, 0, 3);
-    const M = this.M = h[0], np_ = h[1], nr = this.nr = h[2];
+    const h = new Int32Array(buf, 0, 4);
+    const M = this.M = h[0], np_ = h[1], nr = this.nr = h[2], nout = h[3];
+    A = new Float32Array(buf, 16, 1)[0];
     if (wasm && M % 4) wasm = null;  // the kernels step modes in fours
     this.wasm = wasm;
     // Mode arrays are float32 in dsp.c, the band index int32, and the rest float64.
@@ -45,9 +46,10 @@ class Engine {
     // call. Drawing millions per second with Box-Muller took most of the render time.
     this.gtab = view(GTABV, GTAB);
     for (let i = 0; i < GTAB; i++) this.gtab[i] = this.gauss();
-    let o = 12;
+    let o = 20;
     const f32 = (n) => { const a = new Float32Array(buf, o, n); o += 4 * n; return a; };
     const f = f32(M), sigma = f32(M), n = f32(M), kind = f32(M), prof = f32(M);
+    const outs = Array.from({ length: nout }, () => f32(M));
     const h16 = new Uint16Array(buf, o, np_ * nr);
     this.W = Float32Array.from(h16, half);
     this.n = Int32Array.from(n); this.kind = Int32Array.from(kind); this.prof = Int32Array.from(prof);
@@ -79,8 +81,8 @@ class Engine {
     for (let m = 0; m < M; m++) this.count[this.band[m]]++;
     for (const [i, name] of ARR.entries()) if (i >= 6) this[name] = view(i, M);
     this.decay.fill(1);
-    this.shape(A * Math.hypot(0.7, 0.3), Math.atan2(0.3, 0.7), this.o0);
-    this.shape(A * Math.hypot(0.5, 0.6), Math.atan2(-0.6, -0.5), this.o1);
+    // Pickup velocity, left and right, as weights on each mode's velocity. See web/export.py.
+    this.o0.set(outs[0]); this.o1.set(outs[nout > 1 ? 1 : 0]);
     this.out = [this.o0, this.o1];
     this.L = view(OUTL, MAXN); this.R = view(OUTR, MAXN);
     this.stick = view(STICK, 8);
@@ -261,11 +263,10 @@ class Engine {
     for (let b = 0; b < nband; b++) {
       g[b] = 0;
       if (inc[b] > 0 && Aa[b] > 0) {
-        // The positive root of 0.5 A g^2 + B g = inc, in a form that doesn't cancel for B > 0.
-        // For B < 0 it is about -2B/A however small inc is: the kick reshuffles the band's
-        // phases, which is part of what the fit to shell.py relies on.
+        // The root of 0.5 A g^2 + B g = inc nearest zero, the smallest kick that delivers
+        // inc, in a form that doesn't cancel.
         const D = Math.sqrt(Bq[b] * Bq[b] + 2 * Aa[b] * inc[b]);
-        g[b] = (Bq[b] > 0 ? 2 * inc[b] / (Bq[b] + D) : (D - Bq[b]) / Aa[b]) / CTL;
+        g[b] = 2 * inc[b] / (Bq[b] >= 0 ? Bq[b] + D : Bq[b] - D) / CTL;
       }
     }
     if (w) w.cascade_gain(M);
