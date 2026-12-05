@@ -17,14 +17,20 @@
 *{box-sizing:border-box;min-width:0}
 html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Archivo,system-ui,sans-serif;display:flex;flex-direction:column;overflow:hidden}
-header{display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 18px;padding:16px max(4vw,16px) 0}
+header{position:relative;display:flex;flex-wrap:wrap;align-items:baseline;gap:6px 18px;padding:16px calc(max(4vw,16px) + 40px) 0 max(4vw,16px)}
 h1{margin:0;font-size:clamp(26px,4vw,36px);line-height:1.05;font-weight:700;font-stretch:112%}
 #hint{color:var(--dim)}
 .fig{position:relative;flex:1;min-height:300px}
 .fig>canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;cursor:pointer}
 #status{position:absolute;left:0;right:0;bottom:14px;text-align:center;color:var(--dim);font-size:14px;pointer-events:none}
-footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:0 max(4vw,16px) 14px;color:var(--dim);font-size:14px}
+#menu{position:absolute;top:10px;right:max(4vw,16px);z-index:1}
+#menu>summary{list-style:none;display:grid;place-items:center;width:44px;height:44px;margin-right:-10px;border-radius:8px;color:var(--dim);cursor:pointer}
+#menu>summary::-webkit-details-marker{display:none}
+#menu>summary:hover,#menu[open]>summary{color:var(--ink)}
+#menu>summary:focus-visible{outline:2px solid rgb(214,64,40)}
+#panel{position:absolute;right:0;top:calc(100% + 8px);z-index:1;width:min(320px,calc(100vw - 32px));display:grid;gap:12px;padding:14px;background:var(--bg);border:1px solid var(--dim);border-radius:10px;color:var(--dim);font-size:14px}
 #meter{font-variant-numeric:tabular-nums}
+#meter:empty{display:none}
 #slow{font:inherit;color:var(--ink);background:none;border:1px solid var(--dim);border-radius:8px;padding:10px 14px;min-height:44px;cursor:pointer;text-align:start}
 #slow:focus-visible{outline:2px solid rgb(214,64,40);outline-offset:2px}
 #slow:disabled{cursor:default;opacity:.6}
@@ -34,22 +40,28 @@ footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:0 max
 <header>
   <h1>Crash cymbal</h1>
   <span id="hint">Tap to strike. Hold to choke. Quicker taps hit harder.</span>
+  <details id="menu">
+    <summary aria-label="Menu"><svg width="22" height="16" viewBox="0 0 22 16" aria-hidden="true"><path d="M1 2h20M1 8h20M1 14h20" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></summary>
+    <div id="panel">
+      <button id="slow" type="button">This is too slow. I accept that you're uploading telemetry to fix my slow phone.</button>
+      <span id="meter"></span>
+    </div>
+  </details>
 </header>
 <div class="fig"><canvas id="c"></canvas><div id="status">Loading modes…</div></div>
-<footer>
-  <button id="slow" type="button">This is too slow. I accept that you're uploading telemetry to fix my slow phone.</button>
-  <span id="meter"></span>
-</footer>
 <script>
 {
 const RB = 0.06 / 0.2032, RC = 0.012 / 0.2032;  // bell and clamp radii as fractions of the edge
 const HOLD_MS = 200;
-const VERSION = 'e0a9295';  // stamped by publish.sh
+const VERSION = 'fbc2623';  // stamped by publish.sh
 const REPORTS = 'https://c7t-cymbal.firebaseio.com/reports.json';  // web/firebase/
 // ?engine=js forces the JS engine. Otherwise dsp.wasm runs where the browser has WASM SIMD.
 const ENGINE = new URLSearchParams(location.search).get('engine') === 'js' ? 'js' : 'wasm';
 const meter = document.getElementById('meter'), slowBtn = document.getElementById('slow');
 let wasmBytes = null, engine = '', modes = 0, load = 0, strikes = 0, chokes = 0, t0 = performance.now();
+const menu = document.getElementById('menu');
+// Close the menu on a press elsewhere, unless a report is still sending.
+addEventListener('pointerdown', e => { if (menu.open && !menu.contains(e.target) && !slowBtn.disabled) menu.open = false; });
 const pending = new Map();  // reply type -> resolver
 // Startup and error events, with seconds since load, for the report.
 const events = [];
