@@ -44,7 +44,7 @@ footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:0 max
 {
 const RB = 0.06 / 0.2032, RC = 0.012 / 0.2032;  // bell and clamp radii as fractions of the edge
 const HOLD_MS = 200;
-const VERSION = '542dec3';  // stamped by publish.sh
+const VERSION = '1a7f705';  // stamped by publish.sh
 const REPORTS = 'https://c7t-cymbal.firebaseio.com/reports.json';  // web/firebase/
 // ?engine=js forces the JS engine. Otherwise dsp.wasm runs where the browser has WASM SIMD.
 const ENGINE = new URLSearchParams(location.search).get('engine') === 'js' ? 'js' : 'wasm';

@@ -14,7 +14,7 @@ const STICK_MASS = 0.003, KH = 1e9;
 const PAD_RING = 6,  // slow() unrolls the pad's 1 + PAD_RING = 7 points
       PAD_RADIUS = 0.03, PAD_DAMPING = 1000.0;
 // The pad touches modes below PAD_FMAX. The cascade drains the rest into them.
-const PAD_FMAX = 6000;
+const PAD_FMAX = 4000;
 const NP = 1 + PAD_RING;
 // Below this total mode energy the cymbal is about 100 dB under a medium strike,
 // and render() stops stepping modes until the next strike or touch.
