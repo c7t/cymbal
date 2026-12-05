@@ -44,7 +44,7 @@ footer{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:0 max
 {
 const RB = 0.06 / 0.2032, RC = 0.012 / 0.2032;  // bell and clamp radii as fractions of the edge
 const HOLD_MS = 200;
-const VERSION = 'e198f1e';  // stamped by publish.sh
+const VERSION = 'd0d63f7';  // stamped by publish.sh
 const REPORTS = 'https://c7t-cymbal.firebaseio.com/reports.json';  // web/firebase/
 // ?engine=js forces the JS engine. Otherwise dsp.wasm runs where the browser has WASM SIMD.
 const ENGINE = new URLSearchParams(location.search).get('engine') === 'js' ? 'js' : 'wasm';
@@ -114,7 +114,16 @@ function polar(e) {
   const b = cv.getBoundingClientRect(), x = (e.clientX - b.left - cx) / R, y = (e.clientY - b.top - cy) / R;
   return { x, y, r: Math.hypot(x, y), th: Math.atan2(y, x) };
 }
-function placePad(p) { pad = p; send({ type: 'finger', r: Math.min(p.r, 1), th: p.th }); }
+// Moving the finger redoes the pad setup on the audio thread, so a hand that only jitters stays put.
+// 0.025 of the radius is 5 mm on a 16" cymbal.
+const PAD_MOVE = 0.025;
+let padSent = null;
+function placePad(p) {
+  pad = p;
+  if (padSent && Math.hypot(p.x - padSent.x, p.y - padSent.y) < PAD_MOVE) return;
+  padSent = { x: p.x, y: p.y };
+  send({ type: 'finger', r: Math.min(p.r, 1), th: p.th });
+}
 function heldPointers() { return [...pointers.values()].filter(p => p.held); }
 
 cv.addEventListener('pointerdown', e => {
@@ -146,7 +155,7 @@ function release(e) {
   } else {
     const rest = heldPointers();
     if (rest.length) placePad(rest[rest.length - 1]);
-    else { pad = null; send({ type: 'lift' }); }
+    else { pad = null; padSent = null; send({ type: 'lift' }); }
   }
 }
 cv.addEventListener('pointerup', release);
