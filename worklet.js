@@ -10,7 +10,7 @@
 let A = 0;                 // radius in m, from the bank
 const CTL = 32;            // cascade control interval, samples
 const KAPPA = 153, PEXP = 0.5, CHI = 8000, REXP = 1, BAND_LO = 100.0;
-const STICK_MASS = 0.003, KH = 1e10;
+const STICK_MASS = 0.002, KH = 5e9;
 const PAD_RING = 6,  // slow() unrolls the pad's 1 + PAD_RING = 7 points
       PAD_RADIUS = 0.03, PAD_DAMPING = 1000.0;
 // The pad touches modes below PAD_FMAX. The cascade drains the rest into them.
