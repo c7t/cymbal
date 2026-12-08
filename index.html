@@ -53,7 +53,7 @@ h1{margin:0;font-size:clamp(26px,4vw,36px);line-height:1.05;font-weight:700;font
 {
 const RB = 0.0689 / 0.2286, RC = 0.012 / 0.2286;  // bell and clamp radii as fractions of the edge
 const HOLD_MS = 200;
-const VERSION = '79c47c8';  // stamped by publish.sh
+const VERSION = 'c3c4a3a';  // stamped by publish.sh
 const REPORTS = 'https://c7t-cymbal.firebaseio.com/reports.json';  // web/firebase/
 // ?engine=js forces the JS engine. Otherwise dsp.wasm runs where the browser has WASM SIMD.
 const ENGINE = new URLSearchParams(location.search).get('engine') === 'js' ? 'js' : 'wasm';

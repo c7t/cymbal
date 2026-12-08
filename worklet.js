@@ -9,7 +9,7 @@
 
 let A = 0;                 // radius in m, from the bank
 const CTL = 32;            // cascade control interval, samples
-const KAPPA = 153, PEXP = 0.5, CHI = 8000, REXP = 1, BAND_LO = 100.0;
+const KAPPA = 153, PEXP = 0.5, CHI = 4000, REXP = 1, BAND_LO = 100.0;
 const STICK_MASS = 0.002, KH = 5e9;
 const PAD_RING = 6,  // slow() unrolls the pad's 1 + PAD_RING = 7 points
       PAD_RADIUS = 0.03, PAD_DAMPING = 1000.0;
@@ -48,11 +48,12 @@ class Engine {
     for (let i = 0; i < GTAB; i++) this.gtab[i] = this.gauss();
     let o = 20;
     const f32 = (n) => { const a = new Float32Array(buf, o, n); o += 4 * n; return a; };
-    const f = f32(M), sigma = f32(M), n = f32(M), kind = f32(M), prof = f32(M);
+    const f = f32(M), sigma = f32(M), n = f32(M), kind = f32(M), prof = f32(M), rot = f32(M);
     const outs = Array.from({ length: nout }, () => f32(M));
     const h16 = new Uint16Array(buf, o, np_ * nr);
     this.W = Float32Array.from(h16, half);
     this.n = Int32Array.from(n); this.kind = Int32Array.from(kind); this.prof = Int32Array.from(prof);
+    this.rot = Float64Array.from(rot);
     this.nprof = np_;
     this.prow = new Float64Array(np_);
     const k = this.k = 1 / fs;
@@ -108,7 +109,7 @@ class Engine {
     const i = Math.min(Math.floor(x), nr - 2), t = x - i, W = this.W, p = this.prow;
     for (let j = 0; j < this.nprof; j++) p[j] = (1 - t) * W[j * nr + i] + t * W[j * nr + i + 1];
     for (let m = 0; m < this.M; m++) {
-      const a = this.n[m] * th;
+      const a = this.n[m] * (th - this.rot[m]);
       dst[m] = p[this.prof[m]] * (this.kind[m] ? Math.sin(a) : Math.cos(a));
     }
     return dst;
